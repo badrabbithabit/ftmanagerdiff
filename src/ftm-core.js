@@ -506,6 +506,155 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * Physical resampling (axis-shift-aware comparison)
+   * ------------------------------------------------------------------ */
+
+  // Relative tolerance for the physical compare. Interpolated base-equivalents
+  // carry float noise even at exact grid hits, so "changed" means
+  // |delta| > PHYS_TOL_REL * max(1, |comp|). Positional cell comparison stays
+  // exact everywhere else.
+  const PHYS_TOL_REL = 1e-6;
+
+  /**
+   * Usable domain of an axis: the longest finite prefix, which must be
+   * ascending (equal values allowed — a zero-width span interpolates as
+   * f=0). Cells past the first NaN have no physical coordinate and can
+   * never be interpolation corners; a descending step inside the finite
+   * prefix invalidates the whole axis (bisect would be ill-defined).
+   * Returns null when there is no usable domain.
+   */
+  function axisDomain(v) {
+    let n = 0;
+    while (n < v.length && Number.isFinite(v[n])) n++;
+    if (n === 0) return null;
+    for (let i = 1; i < n; i++) if (v[i] < v[i - 1]) return null;
+    return { v: v.slice(0, n), n };
+  }
+
+  /**
+   * Per-axis interpolation weights for a query x against domain dom:
+   * [{i, w}, ...] with weights summing to 1. null = x lies outside
+   * [dom.v[0], dom.v[n-1]] — we do NOT clamp to the edge value (that would
+   * fabricate data the base file never contained); the caller counts the
+   * point as 'outside'. A single-node axis is degenerate: node 0, weight 1,
+   * query value ignored.
+   */
+  function axisWeights(dom, x) {
+    const v = dom.v, n = dom.n;
+    if (n === 1) return [{ i: 0, w: 1 }];
+    if (!(x >= v[0] && x <= v[n - 1])) return null;
+    let lo = 0, hi = n - 2; // largest j with v[j] <= x
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (v[mid] <= x) lo = mid; else hi = mid - 1; }
+    const span = v[lo + 1] - v[lo];
+    if (span <= 0) return [{ i: lo, w: 1 }];
+    const f = (x - v[lo]) / span;
+    if (f <= 0) return [{ i: lo, w: 1 }];
+    if (f >= 1) return [{ i: lo + 1, w: 1 }];
+    return [{ i: lo, w: 1 - f }, { i: lo + 1, w: f }];
+  }
+
+  /**
+   * Base-table value at physical point (x, y): bilinear interpolation over
+   * the sparse grid. NaN holes are never assumed zero — a point whose
+   * non-zero-weight corners include a NaN cell is a 'hole', not a value.
+   *   { status: 'ok', value } | { status: 'outside' } | { status: 'hole' }
+   */
+  function interpBase(base, xdom, ydom, x, y) {
+    const wx = axisWeights(xdom, x);
+    if (wx === null) return { status: 'outside' };
+    const wy = axisWeights(ydom, y);
+    if (wy === null) return { status: 'outside' };
+    let sum = 0;
+    for (const a of wx) {
+      for (const b of wy) {
+        const w = a.w * b.w;
+        if (w === 0) continue;
+        const c = base.matrix[b.i][a.i];
+        if (!Number.isFinite(c)) return { status: 'hole' };
+        sum += w * c;
+      }
+    }
+    return { status: 'ok', value: sum };
+  }
+
+  /**
+   * Physical compare of two extracted tables: interpolate BASE at the
+   * physical coordinates (axis values) of every finite-valued COMP cell and
+   * report what base would have output there — the honest answer when the
+   * two grids do not line up positionally (resized tables, shifted
+   * breakpoints): the same cell INDEX is a different physical point, but the
+   * same AXIS VALUE is the same physical point wherever it appears.
+   *
+   * Delta convention matches diffTable/gridStats: delta = baseEq - comp.
+   * Points outside the base axis range are counted, NOT clamped to the edge
+   * value; NaN base corners make a point a hole, never zero. Invariant:
+   *   points === baseEq + holes + outside + unknownCoords
+   *
+   * Returns null when not computable (base axes have no finite ascending
+   * prefix). Result:
+   *   { points, baseEq, holes, outside, unknownCoords, changed,
+   *     maxDelta, meanDelta, meanAbsDelta, samples }
+   * The three delta stats are 0 when nothing changed; samples are the top 5
+   * changed points by |delta| desc: { x, y, baseEq, comp, delta } (x/y null
+   * on degenerate base axes).
+   */
+  function physicalCompare(base, comp) {
+    if (!base || !comp) return null;
+    const xdom = axisDomain(base.xAxes);
+    const ydom = axisDomain(base.yAxes);
+    if (xdom === null || ydom === null) return null;
+
+    let points = 0, ok = 0, holes = 0, outside = 0, unknownCoords = 0;
+    let changed = 0, sumD = 0, sumAbs = 0, maxAbs = -1, maxD = 0;
+    const samples = [];
+
+    for (let r = 0; r < comp.rows; r++) {
+      const y = comp.yAxes[r];
+      for (let c = 0; c < comp.cols; c++) {
+        const cv = comp.matrix[r][c];
+        if (!Number.isFinite(cv)) continue; // a hole in COMP is not a point
+        points++;
+        const x = comp.xAxes[c];
+        const xKnown = xdom.n === 1 || Number.isFinite(x);
+        const yKnown = ydom.n === 1 || Number.isFinite(y);
+        if (!xKnown || !yKnown) { unknownCoords++; continue; }
+        const res = interpBase(base, xdom, ydom, x, y);
+        if (res.status === 'outside') { outside++; continue; }
+        if (res.status === 'hole') { holes++; continue; }
+        ok++;
+        const d = res.value - cv;
+        if (Math.abs(d) > PHYS_TOL_REL * Math.max(1, Math.abs(cv))) {
+          changed++;
+          const ad = Math.abs(d);
+          sumD += d; sumAbs += ad;
+          if (ad > maxAbs) { maxAbs = ad; maxD = d; }
+          samples.push({ x: xdom.n === 1 ? null : x, y: ydom.n === 1 ? null : y, baseEq: res.value, comp: cv, delta: d });
+        }
+      }
+    }
+
+    samples.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+    return {
+      points, baseEq: ok, holes, outside, unknownCoords, changed,
+      maxDelta: changed ? maxD : 0,
+      meanDelta: changed ? sumD / changed : 0,
+      meanAbsDelta: changed ? sumAbs / changed : 0,
+      samples: samples.slice(0, 5)
+    };
+  }
+
+  /** Do the first n axis values of u and v line up? (1e-9, NaN-vs-NaN passes;
+   *  same style as extractTables key matching.) Used by diffTable. */
+  function axesMatch(u, v, n) {
+    for (let i = 0; i < n; i++) {
+      const x = u[i], y = v[i];
+      if (Number.isNaN(x) || Number.isNaN(y)) { if (!(Number.isNaN(x) && Number.isNaN(y))) return false; continue; }
+      if (Math.abs(x - y) >= 1e-9) return false;
+    }
+    return true;
+  }
+
+  /* ------------------------------------------------------------------ *
    * Table diff
    * ------------------------------------------------------------------ */
 
@@ -514,7 +663,7 @@
    * Always returns the full stats shape:
    *   { sameSize, deltaMatrix, changedCells, totalCells,
    *     minDelta, maxDelta, maxAbsDelta, meanAbsDelta,
-   *     dimsBase, dimsComp, xDelta?, yDelta? }
+   *     dimsBase, dimsComp, xDelta?, yDelta?, physical? }
    * plus, when dimensions differ, { reason, baseSize, compSize } (kept for
    * backward compatibility).
    *
@@ -532,6 +681,13 @@
    * overlap subgrid. When the axes differ the delta fields stay null (the
    * overlapping cells sit at different coordinates — comparing them would
    * be dishonest).
+   *
+   * physical?: whenever the grids do not line up positionally — dimension
+   * mismatch (shared overlap or not) or same size but shifted axes — the
+   * result also carries physicalCompare(): the base table resampled at every
+   * compare breakpoint, so the diff stays meaningful in physical terms even
+   * when cell indices no longer denote the same point. null when not
+   * computable (unusable base axes); absent when positional == physical.
    *
    * When changedCells > 0 but every change is NaN-vs-value (no finite
    * delta exists), minDelta/maxDelta/maxAbsDelta/meanAbsDelta are null, not
@@ -585,15 +741,6 @@
 
     if (base.rows !== comp.rows || base.cols !== comp.cols) {
       const or = Math.min(base.rows, comp.rows), oc = Math.min(base.cols, comp.cols);
-      // Do the overlap axes line up? (1e-9, same style as extractTables key matching)
-      const axesMatch = (u, v, n) => {
-        for (let i = 0; i < n; i++) {
-          const x = u[i], y = v[i];
-          if (Number.isNaN(x) || Number.isNaN(y)) { if (!(Number.isNaN(x) && Number.isNaN(y))) return false; continue; }
-          if (Math.abs(x - y) >= 1e-9) return false;
-        }
-        return true;
-      };
       const shared = axesMatch(base.xAxes, comp.xAxes, oc) && axesMatch(base.yAxes, comp.yAxes, or);
       const shell = {
         sameSize: false,
@@ -611,7 +758,10 @@
           deltaMatrix: s.deltaMatrix,
           changedCells: s.changedCells,
           minDelta: s.minDelta, maxDelta: s.maxDelta,
-          maxAbsDelta: s.maxAbsDelta, meanAbsDelta: s.meanAbsDelta
+          maxAbsDelta: s.maxAbsDelta, meanAbsDelta: s.meanAbsDelta,
+          // overlap axes match, but compare breakpoints beyond the overlap
+          // have no positional counterpart — the resample covers them
+          physical: physicalCompare(base, comp)
         });
       }
       // axes differ: counts only, no delta numbers (overlap cells are not comparable)
@@ -627,12 +777,13 @@
         partialOverlap: false,
         deltaMatrix: null,
         changedCells: changed,
-        minDelta: null, maxDelta: null, maxAbsDelta: null, meanAbsDelta: null
+        minDelta: null, maxDelta: null, maxAbsDelta: null, meanAbsDelta: null,
+        physical: physicalCompare(base, comp)
       });
     }
     const s = gridStats(base.rows, base.cols);
     const axisDelta = (u, v) => u.map((x, i) => x - v[i]);
-    return {
+    const res = {
       sameSize: true,
       partialOverlap: false,
       deltaMatrix: s.deltaMatrix,
@@ -646,13 +797,21 @@
       xDelta: axisDelta(base.xAxes, comp.xAxes),
       yDelta: axisDelta(base.yAxes, comp.yAxes)
     };
+    // Same size but shifted axes: the positional stats above compare different
+    // physical points at the same index — attach the resampled comparison so
+    // the UI can report what base would have output at each compare breakpoint.
+    if (!axesMatch(base.xAxes, comp.xAxes, base.cols) || !axesMatch(base.yAxes, comp.yAxes, base.rows))
+      res.physical = physicalCompare(base, comp);
+    return res;
   }
 
   /**
    * Flat per-table summary for the tables-first view: one row per table
    * path present in EITHER map (matched by path.join('/')).
    * Row: { path, name, status, dimsBase, dimsComp, changedCells, totalCells,
-   *        minDelta, maxDelta, maxAbsDelta, meanAbsDelta, diff }
+   *        minDelta, maxDelta, maxAbsDelta, meanAbsDelta, physical, diff }
+   * physical: the diffTable physical-resample stats when the two grids do
+   * not line up positionally (resized / shifted axes), else null.
    * status: 'changed' | 'resized' | 'only-in-base' | 'only-in-comp' | 'equal'.
    * When compTables is null/undefined (single-file mode) every row is
    * 'equal' with no diff stats. Default sort is status-aware: changed (0)
@@ -696,6 +855,7 @@
         dimsComp: c ? [c.rows, c.cols] : null,
         changedCells: null, totalCells: null,
         minDelta: null, maxDelta: null, maxAbsDelta: null, meanAbsDelta: null,
+        physical: null,
         diff: null
       };
       if (b && c) {
@@ -707,6 +867,7 @@
         row.maxDelta = d.maxDelta;
         row.maxAbsDelta = d.maxAbsDelta;
         row.meanAbsDelta = d.meanAbsDelta;
+        row.physical = d.physical || null;
         row.status = d.sameSize ? (d.changedCells > 0 ? 'changed' : 'equal') : 'resized';
       } else if (cm) {
         row.status = b ? 'only-in-base' : 'only-in-comp';
@@ -735,6 +896,6 @@
     parseXml, parseFtm,
     extractTables,
     diffTrees, countChanges,
-    diffTable, summarizeTables
+    diffTable, physicalCompare, summarizeTables
   };
 }));

@@ -105,14 +105,69 @@ TuneCompare.com is dead.
       green incl. pure-JS AES/SHA vs node crypto cross-check + flex-vs-gas
       real diff on decrypted maps.
 
+## Phase 6 — CI + physical resampling (2026-12-24)
+Idea source: comparison against github.com/chapel976/fpcal-drift (the Hondata
+FlashPro analogue of this tool). Its fpdiff.py resamples the base table onto
+the tuned axes when axis tables shift — the honest answer when the same cell
+index is a different physical point. Export/drift-matrix/tune-log ideas from
+that repo were reviewed and consciously left out of scope.
+- [x] 6a. CI: `.github/workflows/test.yml` (push/PR, Node 22,
+      `node tests/run-all.js`). samples/ is gitignored, so the samples suites
+      skip on a fresh checkout by design; core + adversarial QA + physical +
+      pure-crypto tests must pass with no local files.
+- [x] 6b. Physical resampling in core: `physicalCompare()` — bilinear
+      interpolation of base at every finite-valued compare breakpoint;
+      delta = baseEq − comp; relative 1e-6 tolerance (PHYS_TOL_REL); holes
+      never zero, out-of-range counted never clamped; invariant
+      points = baseEq + holes + outside + unknownCoords; top-5 samples by
+      |delta|. `diffTable` attaches `physical` whenever the grids don't line
+      up positionally (dim mismatch — shared or not — or same size with
+      shifted axes); `summarizeTables` rows carry `row.physical`.
+- [x] 6c. UI: Max Δ / Avg |Δ| columns fall back to the physical numbers when
+      positional deltas are null (resized/shifted rows used to show "—");
+      status-badge + cells tooltips and a panel legend note summarise the
+      resample; same-size axis-shifted rows get a warning that the positional
+      Δ grid compares different physical points at the same cell index.
+      Smoke-tested through a stub-DOM harness on the BMW pair (142 visible
+      rows, fallback cell −8.74, notes render, tree view clean).
+- [x] 6d. QA: tests/qa/physical.test.js (13 — hand-computed bilinear, exact
+      hits bit-for-bit on nasty floats, holes/outside/unknown, 1-D degenerate
+      axis, self-diff, relative tolerance, seeded 40-iteration property test,
+      summarizeTables wiring) + table-view BMW goldens (118/370 rows carry
+      physical: 95 resized + 11 changed + 12 equal-with-shifted-axes;
+      Inj_MainTps_A_Table 345/360 differ, max Δ −8.74, 15 outside base range,
+      top sample verified against an independent bilinear recompute).
+      6 suites / 61 tests green.
+- [x] 6e. Reviewer pass (subagent static audit + own test runs): verdict
+      safe-to-commit. Fixed two nits it found — sortVal didn't mirror the
+      renderer's physical fallback (sorting by Max Δ / Avg |Δ| diverged from
+      the displayed numbers), and the axisDomain docstring was vague about
+      descending axes invalidating the whole domain. Noted: run-all.js and
+      physical.test.js must land in the same commit (run-all.js references
+      the suite unconditionally; CI on a fresh checkout would otherwise
+      spawn a missing file). Declined as out of scope: guarding interpBase
+      against hand-crafted axes-longer-than-matrix tables (unreachable via
+      extractTables; diffTable has the same exposure — failing loudly on a
+      broken contract beats silently counting caller bugs as holes).
+
 ## Decisions log
 - Local single-page web app (TuneCompare replacement UX), dependency-free,
   fully offline. Core is a UMD lib so node tests exercise the same code path.
 - Deviations from original TuneCompare (documented in README): locked maps are
   shown with a warning instead of blanked; compare-only keys reported; table
   cells matched by Key not position; raw-deflate accepted as fallback.
+- 2026-12-24: physical-resample honesty rules: no edge clamping (out-of-range
+  breakpoints are counted, not fabricated), holes never assumed zero, exact
+  grid hits return the stored double bit-for-bit, relative tolerance only for
+  interpolated values. Positional stats are kept for backward compatibility;
+  `physical` is strictly additive.
 
 ## Findings log
+- 2026-12-24: BMW pair ground truth for physical resample — 12 'equal'
+  tables have differing axes but resample to identical values (axis relabels
+  with consistent content, changed=0); 11 same-size 'changed' tables have
+  shifted axes, where the old positional stats silently compared different
+  physical points — now flagged in the panel and covered by the resample.
 - Full format writeup now lives in **docs/FORMAT.md** (single source of truth).
 - 2026-10-05: **Two .ftm container flavors**: open (gzip/zlib XML at byte 0) and
   **encrypted** (observed on 2 official PnP maps: magic 39fa/4d23, entropy

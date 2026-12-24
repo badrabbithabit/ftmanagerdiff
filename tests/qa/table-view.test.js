@@ -113,6 +113,58 @@ async function main() {
     });
   });
 
+  await t('BMW pair: axis-shifted grids carry physical-resample stats; invariants + goldens', () => {
+    let withPhys = 0;
+    const byStatus = {};
+    rows.forEach(r => {
+      const p = r.physical;
+      if (!p) return;
+      withPhys++;
+      byStatus[r.status] = (byStatus[r.status] || 0) + 1;
+      assert.strictEqual(p.points, p.baseEq + p.holes + p.outside + p.unknownCoords,
+        'invariant at ' + r.path);
+      assert.ok(p.changed <= p.baseEq, 'changed <= baseEq at ' + r.path);
+      assert.ok(p.samples.length <= 5);
+      p.samples.forEach(s => {
+        assert.ok(Math.abs(s.delta - (s.baseEq - s.comp)) < 1e-9, 'sample delta consistent at ' + r.path);
+      });
+    });
+    // ground truth for this pair: all 95 resized tables have non-lining-up axes,
+    // 11 same-size changed tables have shifted axes (positional stats misleading
+    // there), 12 equal tables have differing axes that still resample identical.
+    assert.strictEqual(withPhys, 118);
+    assert.deepStrictEqual(byStatus, { resized: 95, changed: 11, equal: 12 });
+    // known case: Inj_MainTps_A_Table 23x13 -> 24x15, overlap axes differ
+    // (base x 0..100 grid vs comp x 0..98 retuned grid, comp has one extra
+    // y row beyond base range -> 15 outside points = 1 row x 15 cols).
+    const t = rows.find(r => r.path === 'InjTables/Inj_MainTps_A_Table');
+    assert.strictEqual(t.diff.partialOverlap, false);
+    assert.ok(t.physical, 'axes shifted -> physical stats present');
+    assert.strictEqual(t.physical.points, 360, 'full 24x15 compare grid, all finite');
+    assert.strictEqual(t.physical.baseEq, 345);
+    assert.strictEqual(t.physical.outside, 15);
+    assert.strictEqual(t.physical.changed, 345);
+    assert.ok(Math.abs(t.physical.maxDelta + 8.7356) < 1e-3,
+      'max physical delta ~ -8.7356 (top sample x=98 y=4500), got ' + t.physical.maxDelta);
+    // spot-check the top sample against an independent bilinear recompute
+    const s = t.physical.samples[0];
+    const tb = C.extractTables(b.tree).find(x => x.path.join('/') === t.path);
+    const ta = C.extractTables(a.tree).find(x => x.path.join('/') === t.path);
+    let j = -1, i = -1;
+    for (let k = 0; k < ta.xAxes.length - 1; k++) if (ta.xAxes[k] <= s.x && s.x <= ta.xAxes[k + 1]) { j = k; break; }
+    for (let k = 0; k < ta.yAxes.length - 1; k++) if (ta.yAxes[k] <= s.y && s.y <= ta.yAxes[k + 1]) { i = k; break; }
+    const fx = (s.x - ta.xAxes[j]) / (ta.xAxes[j + 1] - ta.xAxes[j]);
+    const fy = (s.y - ta.yAxes[i]) / (ta.yAxes[i + 1] - ta.yAxes[i]);
+    const v = (1 - fx) * (1 - fy) * ta.matrix[i][j] + fx * (1 - fy) * ta.matrix[i][j + 1] +
+      (1 - fx) * fy * ta.matrix[i + 1][j] + fx * fy * ta.matrix[i + 1][j + 1];
+    assert.ok(Math.abs(v - s.baseEq) < 1e-9, 'independent bilinear matches impl: ' + v + ' vs ' + s.baseEq);
+    assert.ok(tb, 'comp table found');
+    // equal-status rows with differing axes still resample clean (no hidden changes)
+    const eqPhys = rows.filter(r => r.status === 'equal' && r.physical);
+    assert.strictEqual(eqPhys.length, 12);
+    assert.ok(eqPhys.every(r => r.physical.changed === 0), 'equal rows physically agree');
+  });
+
   console.log('\ntable-view: ' + passed + ' passed, ' + failed + ' failed');
   if (failed) process.exitCode = 1;
 }

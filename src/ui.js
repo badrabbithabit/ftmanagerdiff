@@ -204,7 +204,12 @@
       case 'status': return r.status;
       case 'dims': return r.dimsBase ? r.dimsBase[0] * 100000 + r.dimsBase[1] : -1;
       case 'pctChanged': return (r.changedCells !== null && r.totalCells) ? r.changedCells / r.totalCells : null;
-      default: return r[key];
+      default:
+        // mirror the renderer: Max Δ / Avg |Δ| fall back to the physical-resample
+        // numbers when positional deltas are null, so sorting matches display
+        if ((key === 'maxDelta' || key === 'meanAbsDelta') && !Number.isFinite(r[key]) && r.physical)
+          return r.physical[key];
+        return r[key];
     }
   }
 
@@ -255,9 +260,13 @@
     if (q) list = list.filter(r => r.path.toLowerCase().includes(q));
     list = sortRows(list.slice());
 
-    // global |delta| max drives the diverging color intensity, like the grid
+    // global |delta| max drives the diverging color intensity, like the grid.
+    // Physical-resample magnitudes join the scale so fallback cells color consistently.
     let gmax = 0;
-    state.rows.forEach(r => { if (Number.isFinite(r.maxAbsDelta) && r.maxAbsDelta > gmax) gmax = r.maxAbsDelta; });
+    state.rows.forEach(r => {
+      if (Number.isFinite(r.maxAbsDelta) && r.maxAbsDelta > gmax) gmax = r.maxAbsDelta;
+      if (r.physical && Number.isFinite(r.physical.maxDelta) && Math.abs(r.physical.maxDelta) > gmax) gmax = Math.abs(r.physical.maxDelta);
+    });
 
     const tbl = el('table', 'tview');
     const thead = el('thead');
@@ -294,6 +303,7 @@
         const bg = deltaColor(sign * r.maxAbsDelta, gmax); // hue = dominant direction, intensity vs global max
         if (bg) badge.style.backgroundColor = bg;
       }
+      if (r.physical) badge.title = physText(r.physical);
       tdSt.appendChild(badge);
       tr.appendChild(tdSt);
 
@@ -303,7 +313,8 @@
       if (r.changedCells !== null && r.diff && (r.diff.partialOverlap || !r.diff.sameSize)) {
         tdCells.textContent += ' overlap';
         const or = Math.min(r.dimsBase[0], r.dimsComp[0]), oc = Math.min(r.dimsBase[1], r.dimsComp[1]);
-        tdCells.title = 'changed cells over the ' + or + '\u00D7' + oc + ' overlap';
+        tdCells.title = 'changed cells over the ' + or + '\u00D7' + oc + ' overlap' +
+          (r.physical ? ' \u00B7 ' + physText(r.physical) : '');
       }
       tr.appendChild(tdCells);
       const pct = (r.changedCells !== null && r.totalCells) ? r.changedCells / r.totalCells : null;
@@ -312,12 +323,21 @@
         tdPct.title = 'share of the overlapping subgrid that changed';
       tr.appendChild(tdPct);
       for (const key of ['minDelta', 'maxDelta', 'meanAbsDelta']) {
-        const v = r[key];
+        let v = r[key];
+        let fromPhys = false;
+        // positional delta unavailable (resized / shifted grids): fall back to
+        // the physical-resample numbers — base interpolated at the compare breakpoints
+        if (!Number.isFinite(v) && r.physical && (key === 'maxDelta' || key === 'meanAbsDelta')) {
+          v = r.physical[key];
+          fromPhys = true;
+        }
         const td = el('td', 'tnum', Number.isFinite(v) ? fmt(v) : '\u2014');
         if (!Number.isFinite(v)) {
           if (r.status === 'resized') td.title = 'dimensions differ \u2014 delta unavailable';
           else if (r.status === 'only-in-base' || r.status === 'only-in-comp') td.title = 'table missing on one side';
           else if (r.changedCells > 0) td.title = 'no finite deltas (NaN-vs-value changes only)';
+        } else if (fromPhys) {
+          td.title = physText(r.physical);
         }
         if (Number.isFinite(v) && v !== 0) {
           const bg = deltaColor(v, gmax); // sign of the value picks red/blue, |v|/gmax the intensity
@@ -405,6 +425,7 @@
         body.appendChild(el('div', 'note', 'Base and Compare tables are not the same size (' +
           info.diff.baseSize.join(' \u00D7 ') + ' vs ' + info.diff.compSize.join(' \u00D7') +
           '). Unable to display the diff grid.'));
+        if (info.diff.physical) body.appendChild(el('div', 'legend', physText(info.diff.physical)));
         if (info.base) { body.appendChild(el('div', 'legend', 'Base:')); body.appendChild(renderGrid(info.base, 'base', null)); }
         if (info.comp) { body.appendChild(el('div', 'legend', 'Compare:')); body.appendChild(renderGrid(info.comp, 'comp', null)); }
       } else {
@@ -413,6 +434,11 @@
           '\u0394 = base \u2212 compare \u00B7 ' + info.diff.changedCells + ' of ' +
           (info.base.rows * info.base.cols) + ' cells changed \u00B7 ' +
           'red = base higher, blue = compare higher, saturation \u221D magnitude \u00B7 hatched = no value in the file'));
+        if (info.diff.physical) {
+          if (info.diff.sameSize) body.appendChild(el('div', 'legend',
+            '\u26A0 axes differ between the maps \u2014 the positional \u0394 grid above compares different physical points at the same cell index.'));
+          body.appendChild(el('div', 'legend', physText(info.diff.physical)));
+        }
       }
     }
   }
@@ -421,6 +447,18 @@
     if (Number.isNaN(d) || d === 0) return '';
     const a = 0.18 + 0.72 * Math.min(1, Math.abs(d) / (maxAbs || 1));
     return d > 0 ? 'rgba(226,74,74,' + a.toFixed(2) + ')' : 'rgba(64,132,226,' + a.toFixed(2) + ')';
+  }
+
+  // One-line summary of the physical-resample stats (tooltips + panel notes).
+  function physText(p) {
+    if (!p) return '';
+    let s = 'physical resample \u2014 base interpolated at each compare breakpoint: ' +
+      p.changed + ' of ' + p.points + ' points differ';
+    if (p.changed > 0) s += ' \u00B7 max \u0394 ' + fmtDelta(p.maxDelta) + ', avg |\u0394| ' + fmt(p.meanAbsDelta);
+    if (p.outside) s += ' \u00B7 ' + p.outside + ' outside base range';
+    if (p.holes) s += ' \u00B7 ' + p.holes + ' over base holes';
+    if (p.unknownCoords) s += ' \u00B7 ' + p.unknownCoords + ' without compare coords';
+    return s;
   }
 
   function renderGrid(table, mode, delta) {
