@@ -1,0 +1,15 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # Samples-dependent suites (qa/real-samples, qa/table-view, owner-map
+      # tests) skip gracefully on a fresh checkout — samples/ is gitignored
+      # by design. The rest (core, adversarial QA, physical resampling, pure
+      # crypto primitives) must pass with no local files.
+      - run: node tests/run-all.js
